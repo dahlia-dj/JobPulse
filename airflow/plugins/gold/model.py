@@ -1,18 +1,4 @@
-"""
-Construction du schéma en étoile à partir de la table Silver (PySpark).
-
-Entrée  : DataFrame Silver (une ligne par offre unique, 36 colonnes).
-Sortie  : un DataFrame par table Gold, colonnes dans l'ordre du DDL (schema.py).
-
-Clés :
-- petites dimensions (source, contrat, famille, expérience, études, compétence) :
-  clés entières fixes, issues de listes de référence ;
-- offre, entreprise, localisation : empreinte 64 bits (xxhash64) de la clé naturelle.
-  Une même offre garde donc la même clé d'un chargement à l'autre, même en
-  reconstruction complète.
-"""
 from __future__ import annotations
-
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
@@ -132,6 +118,74 @@ def dim_company(silver: DataFrame) -> DataFrame:
     )
 
 
+# Motif principal d'exclusion, lu dans data_reason (silver/enrich.py, section 5).
+def _rejection_category(reason):
+    r = F.coalesce(reason, F.lit(""))
+    return (F.when(r.startswith("titre exclu"), F.lit("Titre exclu (data center, saisie, BTP...)"))
+             .when(r.contains("métier commercial"), F.lit("Métier commercial"))
+             .when(r.startswith("titre hors numérique"), F.lit("Métier hors numérique"))
+             .when(r.startswith("titre IT sans terme data"), F.lit("Poste IT sans preuve data suffisante"))
+             .otherwise(F.lit("Autre motif")))
+
+
+PIPELINE_STEPS = [  # ordre, libellé
+    (1, "Enregistrements collectés (Bronze)"),
+    (2, "Offres uniques dans chaque source"),
+    (3, "Après fusion des republications"),
+    (4, "Après fusion entre sources"),
+    (5, "Publiées depuis le 01/01/2026"),
+    (6, "Hors périmètre (score < 3)"),
+    (7, "Offres data retenues (Silver -> Gold)"),
+]
+
+
+def quality_tables(spark: SparkSession, silver: DataFrame, rejected: DataFrame | None,
+                   report: dict, dim_source: DataFrame) -> dict[str, DataFrame]:
+    """Tables de la page « Qualité des données » (dernier traitement Silver)."""
+    run_at = report.get("run_at")
+    sources = [r["source_code"] for r in dim_source.select("source_code").collect()]
+    kept = {r["source"]: r["count"] for r in silver.groupBy("source").count().collect()}
+    rej = {r["source"]: r["count"] for r in rejected.groupBy("source").count().collect()} if rejected is not None else {}
+    n_kept, n_rej = sum(kept.values()), sum(rej.values())
+    totals = {
+        1: sum(report.get(s, {}).get("bronze_rows", 0) for s in sources),
+        2: report.get("unique_offers_within_sources"),
+        3: report.get("after_repost_merge"),
+        4: n_kept + n_rej + (report.get("excluded_before_min_date") or 0),
+        5: n_kept + n_rej,
+        6: n_rej,
+        7: n_kept,
+    }
+    by_source = {1: {s: report.get(s, {}).get("bronze_rows", 0) for s in sources}, 6: rej, 7: kept}
+    rows = []
+    for order, label in PIPELINE_STEPS:
+        if totals[order] is not None:
+            rows.append((order, label, "TOUTES", int(totals[order])))
+        for s, n in by_source.get(order, {}).items():
+            rows.append((order, label, s, int(n)))
+    schema = T.StructType([T.StructField("step_order", T.ShortType()), T.StructField("step_label", T.StringType()),
+                           T.StructField("source_code", T.StringType()), T.StructField("offers", T.IntegerType())])
+    pipeline = spark.createDataFrame(rows, schema).withColumn("run_at", F.to_timestamp(F.lit(run_at)))
+
+    src = dim_source.select("source_key", F.col("source_code").alias("source"))
+    if rejected is None:
+        rejected = silver.limit(0)
+    if "data_score" not in rejected.columns:
+        rejected = rejected.withColumn("data_score", F.lit(None).cast("int")).withColumn("data_reason", F.lit(None).cast("string"))
+    reason_col = "rejection_reason" if "rejection_reason" in rejected.columns else "data_reason"
+    quality_rejected = (
+        rejected.join(F.broadcast(src), "source", "inner")
+        .select("offer_id", "source_key", "title",
+                F.col("data_score").cast("short").alias("data_score"),
+                _rejection_category(F.col("data_reason")).alias("rejection_category"),
+                F.col(reason_col).alias("rejection_reason"),
+                F.to_date("last_seen").alias("last_seen"),
+                F.coalesce("is_active", F.lit(False)).alias("is_active"))
+        .dropDuplicates(["offer_id"])
+    )
+    return {"quality_pipeline": pipeline, "quality_rejected": quality_rejected}
+
+
 def build_star_schema(spark: SparkSession, silver: DataFrame) -> dict[str, DataFrame]:
     from silver.enrich import SKILL_CATALOG  # même catalogue que l'extraction
 
@@ -228,6 +282,7 @@ def build_star_schema(spark: SparkSession, silver: DataFrame) -> dict[str, DataF
         F.coalesce("is_active", F.lit(False)).alias("is_active"),
         F.coalesce("is_merged", F.lit(False)).alias("is_merged"),
         F.coalesce("contract_inferred", F.lit(False)).alias("contract_inferred"),
+        (F.col("data_score") if "data_score" in silver.columns else F.lit(None)).cast("short").alias("data_score"),
     )
 
     skills = tables["dim_skill"].select("skill_key", F.col("skill_name").alias("skill"))

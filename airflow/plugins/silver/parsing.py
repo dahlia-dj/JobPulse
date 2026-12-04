@@ -1,28 +1,10 @@
-"""
-Fonctions de parsing et de normalisation de la couche Silver (Python pur,
-sans dépendance à Spark : testables seules, appelées depuis des UDF Spark
-dans transform.py).
-
-Chaque source Bronze a son propre format pour les mêmes informations
-(lieu, contrat, salaire). Ce module les ramène à un vocabulaire commun :
-
-  - contrat : CDI, CDD, FREELANCE, INTERIM, STAGE, ALTERNANCE, AUTRE, INCONNU
-  - temps de travail : FULL_TIME, PART_TIME, INCONNU
-  - salaire : montant min/max + période (YEAR, MONTH, DAY, HOUR), puis un
-    équivalent annuel quand il a un sens (pas pour un tarif journalier
-    freelance)
-  - lieu : ville, code département, région (13 régions + DOM)
-"""
 from __future__ import annotations
-
 import html
 import json
 import re
 import unicodedata
 
-# --------------------------------------------------------------------------
-# Texte
-# --------------------------------------------------------------------------
+
 _TAG_RE = re.compile(r"<[^>]+>")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # Numéros français : 0X XX XX XX XX, +33 X ..., 0033 X ... (séparateurs : espace, point, tiret)
@@ -36,10 +18,6 @@ def unaccent(text: str) -> str:
 
 
 def clean_description(raw: str | None) -> str:
-    """Texte brut exploitable par spaCy : sans balises HTML résiduelles,
-    entités décodées, espaces normalisés, et sans données personnelles
-    (e-mails et numéros de téléphone de recruteurs, exigence de la
-    section 6 du cahier des charges)."""
     if not raw:
         return ""
     text = html.unescape(str(raw))
@@ -70,10 +48,6 @@ _GENDER_TOKEN = re.compile(r"\b([FHfh])/([FHfh])\b")
 
 
 def clean_title(raw: str | None) -> str | None:
-    """Intitulé de poste débarrassé de ce qui n'en fait pas partie : numéro de
-    référence en tête, type de contrat en tête ou en queue (il est déjà dans
-    contract_type), symboles orphelins. « H/F » est conservé. Un titre entièrement
-    en minuscules est mis en casse de titre (« data scientist f/h » -> « Data Scientist F/H »)."""
     if not raw or raw.strip().upper() == "N/A":
         return None
     title = _SPACES_RE.sub(" ", html.unescape(raw)).strip()
@@ -98,7 +72,6 @@ def clean_title(raw: str | None) -> str | None:
 
 
 def norm_text(raw: str | None) -> str:
-    """Clé de comparaison : minuscules, sans accents ni ponctuation."""
     if not raw:
         return ""
     text = unaccent(str(raw)).lower()
@@ -122,13 +95,6 @@ def norm_company(raw: str | None) -> str:
     return " ".join(tokens)
 
 
-# --------------------------------------------------------------------------
-# Entreprise : nettoyage du nom
-# --------------------------------------------------------------------------
-# Les sources renseignent parfois le DIFFUSEUR de l'annonce (job board, plateforme
-# freelance, site d'emploi) à la place de l'employeur. Ces noms, comparés sous leur
-# forme normalisée (norm_company), sont remplacés par une valeur vide
-# (« Non renseignée » dans la couche Gold).
 NOT_EMPLOYERS = {
     # plateformes freelance / ESN de mise en relation
     "collective work", "collective", "free work", "freework", "freelance com", "lehibou", "infreelancing",
@@ -154,13 +120,6 @@ _COMPANY_LABEL_PREFIX = re.compile(r"^\s*(?:entreprise|societe|société|company
 
 
 def clean_company(raw: str | None) -> str | None:
-    """Nom d'entreprise propre, ou None si la source ne donne pas l'employeur.
-
-    - espaces, tabulations et retours à la ligne superflus supprimés ;
-    - préfixes « Entreprise : » et codes internes (« 3510 AIRBUS SAS ») retirés ;
-    - « 1 » parasite collé en fin de nom (« Wavestone1 ») retiré ;
-    - diffuseurs (plateformes, sites d'emploi) et valeurs vides de sens -> None.
-    """
     if raw is None:
         return None
     name = re.sub(r"\s+", " ", str(raw)).strip().strip('"').strip()
@@ -172,10 +131,6 @@ def clean_company(raw: str | None) -> str | None:
         return None
     return name
 
-
-# --------------------------------------------------------------------------
-# Lieu
-# --------------------------------------------------------------------------
 REGIONS = {
     "Auvergne-Rhône-Alpes": ["01", "03", "07", "15", "26", "38", "42", "43", "63", "69", "73", "74"],
     "Bourgogne-Franche-Comté": ["21", "25", "39", "58", "70", "71", "89", "90"],
@@ -215,7 +170,6 @@ def canonical_region(raw: str | None) -> str | None:
 
 
 def _title_case_city(city: str) -> str:
-    """« PARIS » -> « Paris », « LA CIOTAT » -> « La Ciotat », « SAINT-DENIS » -> « Saint-Denis »."""
     if not (city.isupper() or city.islower()):
         return city  # déjà casé par la source
     out, first = [], True
@@ -268,7 +222,6 @@ def parse_location_text(raw: str | None) -> dict:
 
 
 def parse_location_ft(libelle: str | None, postal: str | None, commune: str | None) -> dict:
-    """France Travail : « 75 - PARIS 09 », « 69 - Rhône », « France », avec code postal / INSEE."""
     result = {"city": None, "department_code": None, "region": None}
     libelle = (libelle or "").strip()
     match = re.match(r"^(\d{2,3}|2A|2B)\s*-\s*(.+)$", libelle)
@@ -286,7 +239,6 @@ def parse_location_ft(libelle: str | None, postal: str | None, commune: str | No
 
 
 def parse_location_adzuna(area: list | None, display_name: str | None) -> dict:
-    """Adzuna : area = ["France", "Ile-de-France", "Hauts-de-Seine", "Nanterre", "Courbevoie"]."""
     result = {"city": None, "department_code": None, "region": None}
     area = [a for a in (area or []) if a]
     if len(area) >= 2:
@@ -312,12 +264,8 @@ def parse_location_adzuna(area: list | None, display_name: str | None) -> dict:
     return result
 
 
-# --------------------------------------------------------------------------
-# Contrat
-# --------------------------------------------------------------------------
+
 def _tokens(raw) -> set[str]:
-    """Valeurs de contrat de HelloWork / Free-Work : liste, ou texte
-    « FULL_TIME » / « ["INTERN","FULL_TIME"] » selon ce que Spark a inféré."""
     if raw is None:
         return set()
     if isinstance(raw, (list, tuple)):
@@ -332,9 +280,6 @@ def _tokens(raw) -> set[str]:
 
 
 def map_contract_schemaorg(raw) -> tuple[str, str]:
-    """HelloWork / Free-Work (types schema.org). FULL_TIME seul n'indique pas
-    un CDI : le contrat reste INCONNU, seul le temps de travail est renseigné.
-    TEMPORARY est lu comme CDD (hypothèse, à re-vérifier si besoin)."""
     tokens = _tokens(raw)
     if "INTERN" in tokens:
         contract = "STAGE"
@@ -365,16 +310,12 @@ def map_contract_ft(type_contrat: str | None, nature: str | None, alternance, du
 
 
 def map_contract_adzuna(contract_type: str | None, contract_time: str | None) -> tuple[str, str]:
-    """Adzuna : « permanent » = CDI ; « contract » est trop vague (CDD ou
-    freelance) donc classé AUTRE."""
     contract = {"permanent": "CDI", "contract": "AUTRE"}.get((contract_type or "").lower(), "INCONNU")
     work_time = {"full_time": "FULL_TIME", "part_time": "PART_TIME"}.get((contract_time or "").lower(), "INCONNU")
     return contract, work_time
 
 
-# --------------------------------------------------------------------------
-# Salaire
-# --------------------------------------------------------------------------
+
 HOURS_PER_YEAR = 1607  # base légale française, pour annualiser un taux horaire
 ANNUAL_MIN, ANNUAL_MAX = 8_000, 400_000  # au-delà : valeur aberrante, ignorée
 
@@ -393,9 +334,7 @@ def _num(text) -> float | None:
 
 
 def parse_salary_ft(libelle: str | None) -> dict:
-    """France Travail : « Mensuel de 1900.0 Euros à 2400.0 Euros » ou « Annuel de 28000.0 Euros ».
-    Certains libellés annoncent « Mensuel » avec des montants annuels
-    (ex. « Mensuel de 43000.0 Euros ») : la période est corrigée en YEAR."""
+    
     if not libelle:
         return {}
     match = _FT_SALARY_RE.search(libelle)
@@ -421,8 +360,6 @@ def parse_salary_schemaorg(unit, min_value, max_value, value) -> dict:
 
 
 def annualize(amount: float | None, period: str | None) -> float | None:
-    """Équivalent annuel, seulement quand il a un sens : un tarif journalier
-    freelance (DAY) n'est pas converti. Les valeurs aberrantes sont ignorées."""
     if amount is None or not period:
         return None
     factor = {"YEAR": 1, "MONTH": 12, "HOUR": HOURS_PER_YEAR}.get(period)
@@ -432,11 +369,8 @@ def annualize(amount: float | None, period: str | None) -> float | None:
     return annual if ANNUAL_MIN <= annual <= ANNUAL_MAX else None
 
 
-# --------------------------------------------------------------------------
-# Identifiants
-# --------------------------------------------------------------------------
+
 def source_id_from_url(source: str, url: str | None) -> str | None:
-    """HelloWork : .../emplois/84615734.html -> 84615734. Free-Work : dernier segment du chemin."""
     if not url:
         return None
     path = url.split("?")[0].split("#")[0].rstrip("/")
@@ -446,9 +380,7 @@ def source_id_from_url(source: str, url: str | None) -> str | None:
     return path.rsplit("/", 1)[-1]
 
 
-# --------------------------------------------------------------------------
-# Contrat déduit du texte (quand la source ne le donne pas)
-# --------------------------------------------------------------------------
+
 _CONTRACT_PATTERNS = {
     "ALTERNANCE": re.compile(r"\b(alternance|alternant|alternante|contrat d apprentissage|contrat de professionnalisation)\b"),
     "STAGE": re.compile(r"\b(stage|stagiaire|internship)\b"),
@@ -466,12 +398,6 @@ def _classes(text: str) -> set[str]:
 
 
 def infer_contract_from_text(title: str | None, description: str | None) -> str | None:
-    """Déduit le contrat quand la source ne l'indique pas.
-
-    1. Le titre fait foi s'il cite un seul type (« Alternance - Data Analyst »).
-    2. Sinon, on lit le début de la description : un seul type cité -> retenu ;
-       plusieurs types cités -> on ne tranche pas (None).
-    Prudence volontaire : mieux vaut INCONNU qu'une valeur fausse."""
     in_title = _classes(norm_text(title or ""))
     if len(in_title) == 1:
         return next(iter(in_title))

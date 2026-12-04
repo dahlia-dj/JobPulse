@@ -1,42 +1,4 @@
-"""
-Connecteur pour Free-Work - offres d'emploi et missions freelance IT/data
-(scraping HTTP simple, pas d'API publique).
-
-Constats par sonde (2026-10-20, requêtes simples avec le user-agent du
-projet, aucune protection anti-bot rencontrée) :
-  - Liste : https://www.free-work.com/fr/tech-it/jobs?query={mot-clé}&page={n}
-    La pagination est un paramètre d'URL (pas de bouton à cliquer), et la
-    liste est rendue côté serveur : requests suffit, pas besoin de Playwright.
-    ~16 liens /job-mission/ par page ; quelques offres (mises en avant)
-    reviennent d'une page à l'autre, d'où la déduplication ci-dessous.
-  - Chaque offre a une page détail /fr/tech-it/job-mission/{métier}/{slug}
-    qui contient un bloc JSON-LD schema.org "JobPosting" (title, description,
-    hiringOrganization, jobLocation, employmentType, baseSalary, datePosted,
-    validThrough) -- plus stable que des classes CSS, comme pour HelloWork.
-  - Offres expirées : la liste contient ~10 % de liens vers des offres déjà
-    supprimées ou expirées (la page affiche « l'offre recherchée a été
-    supprimée ou expirée », sans bloc JobPosting). Ce ne sont pas des
-    offres : elles sont ignorées, pas écrites en Bronze avec des "N/A".
-    Garde-fou : si plus de la moitié des pages visitées sont ignorées, on
-    lève une erreur, car c'est le signe d'un changement de balisage du site
-    et non d'offres expirées.
-
-Conformité (à reporter dans docs/data_dictionary.md) :
-  - robots.txt de free-work.com : seuls /login, /logout et /fw-deals sont
-    interdits ; les listes, pages détail et la pagination sont autorisées.
-  - Conditions générales (art. 7.3) : interdisent la reproduction d'un
-    élément du site et l'exploitation professionnelle/commerciale, sans
-    exception académique ; l'extraction visée y concerne la CVthèque, et le
-    scraping n'est pas cité nommément. Zone grise assumée pour un usage
-    académique (PFE) : stockage privé en Bronze, aucune redistribution,
-    débit limité (SCRAPE_DELAY_SECONDS). À rouvrir si le projet sort du
-    cadre académique.
-
-Si le site se met à répondre 403/429 de façon durable (protection
-anti-bot), ce connecteur s'arrête : il ne contourne pas les protections.
-"""
 from __future__ import annotations
-
 import json
 import logging
 import math
@@ -44,7 +6,6 @@ import os
 import re
 import time
 from urllib.parse import urljoin
-
 import requests
 from bs4 import BeautifulSoup
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -54,17 +15,12 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://www.free-work.com"
 SEARCH_URL = f"{BASE_URL}/fr/tech-it/jobs"
 OFFER_PATH = "/job-mission/"
-MAX_PAGES = 100  # garde-fou : ~16 offres par page, soit ~1600 offres au plus
+MAX_PAGES = 100  
 REQUEST_TIMEOUT_SECONDS = 30
-# On collecte un peu plus de liens que max_offers pour compenser les offres
-# expirées (~10 %) qui seront ignorées ; max_offers reste le nombre d'offres
-# valides renvoyées.
 LINK_OVERFETCH_RATIO = 1.2
 MAX_SKIPPED_RATIO = 0.5
 
-# `or` plutôt que le seul défaut de .get() : docker-compose crée quand même
-# la variable d'environnement (vide) si elle est absente du .env, donc
-# .get(clé, defaut) renverrait "" et non le défaut.
+
 SCRAPER_USER_AGENT = os.environ.get("SCRAPER_USER_AGENT") or (
     "Mozilla/5.0 (compatible; PFE-DataEngineering-Bot/1.0; usage academique)"
 )
@@ -84,7 +40,6 @@ def _get(url: str, params: dict | None = None) -> requests.Response:
 
 
 def _extract_offer_links(html: str) -> list[str]:
-    """Liens d'offres d'une page de liste, dédupliqués, sans paramètres ni ancre."""
     links: list[str] = []
     for href in re.findall(r'href="([^"#?]+)', html):
         if OFFER_PATH in href:
@@ -95,8 +50,6 @@ def _extract_offer_links(html: str) -> list[str]:
 
 
 def _extract_job_posting_jsonld(soup: BeautifulSoup) -> dict | None:
-    """Cherche, parmi les blocs JSON-LD de la page (WebPage, JobPosting...),
-    celui de type "JobPosting"."""
     for script in soup.find_all("script", type="application/ld+json"):
         if not script.string:
             continue
@@ -113,8 +66,6 @@ def _extract_job_posting_jsonld(soup: BeautifulSoup) -> dict | None:
 
 
 def _clean_html_text(raw: str | None) -> str:
-    """La description du JSON-LD contient souvent du HTML : on la réduit à
-    du texte brut pour l'extraction de compétences spaCy en aval."""
     if not raw:
         return ""
     return BeautifulSoup(raw, "html.parser").get_text(separator=" ", strip=True)
@@ -133,9 +84,6 @@ def _format_location(job_location) -> str:
 
 
 def _fetch_offer_details(link: str) -> dict | None:
-    """Récupère les champs de l'offre depuis le JSON-LD JobPosting de sa page
-    détail. Renvoie None si la page n'est pas une offre exploitable (offre
-    expirée/supprimée, ou erreur réseau persistante) : l'appelant l'ignore."""
     try:
         response = _get(link)
     except requests.RequestException as exc:
@@ -208,23 +156,6 @@ def _collect_links(max_offers: int | None, keyword: str) -> list[str]:
 
 
 def collect(max_offers: int | None = 1500, keyword: str = "data") -> list[dict]:
-    """Collecte les offres Free-Work : liens depuis la liste paginée, puis
-    détails depuis le JSON-LD de chaque page d'offre.
-
-    Args:
-        max_offers: nombre maximum d'offres valides à renvoyer (les offres
-            expirées, ignorées, ne comptent pas).
-        keyword: mot-clé de recherche (filtrage fait ici, à la Collecte).
-
-    Returns:
-        Liste brute de dicts {title, company, description, location,
-        contract_type, date_posted, valid_through, salary, link} -- pas de
-        transformation métier ici, c'est le rôle de la couche Silver en aval.
-
-    Raises:
-        RuntimeError: si plus de la moitié des pages visitées sont ignorées
-            (balisage du site probablement modifié).
-    """
     link_limit = math.ceil(max_offers * LINK_OVERFETCH_RATIO) if max_offers else None
     links = _collect_links(link_limit, keyword)
     logger.info("Free-Work : %d liens collectés, récupération des détails (JSON-LD)...", len(links))

@@ -1,32 +1,8 @@
-"""
-Enrichissement des offres (étape spaCy de la couche Silver).
-
-Appliqué UNE SEULE FOIS par offre, après le dédoublonnage (annexe G du CDC).
-Quatre enrichissements, tous à base de règles explicites et vérifiables :
-
-  1. skills               compétences techniques normalisées (spaCy PhraseMatcher
-                          + catalogue SKILL_CATALOG, réutilisable pour dim_skill du Gold)
-  2. experience_*         années d'expérience demandées + niveau JUNIOR/CONFIRME/SENIOR
-  3. education_level      niveau d'études minimum demandé (BAC+2 ... DOCTORAT)
-  4. job_family           famille de métier déduite du titre
-
-Pas de modèle statistique à télécharger : on utilise le tokenizer français de
-spaCy (`spacy.blank("fr")`) et son PhraseMatcher. Résultat déterministe,
-rapide, et expliquable en soutenance.
-"""
 from __future__ import annotations
-
 import re
-
 from .parsing import norm_text, unaccent
 
-# --------------------------------------------------------------------------
-# 1. Compétences
-# --------------------------------------------------------------------------
-# canonique -> (catégorie, [variantes écrites dans les annonces])
-# Les variantes sont comparées sans tenir compte des majuscules.
-# Volontairement ABSENTS car trop ambigus : « R » seul, « C » seul, « Go » seul,
-# « SAS » seul (forme juridique), « Fabric » seul, « Synapse » seul.
+
 SKILL_CATALOG: dict[str, tuple[str, list[str]]] = {
     # Langages
     "Python": ("LANGAGE", ["python", "python3"]),
@@ -137,7 +113,6 @@ _matcher = None
 
 
 def _load_matcher():
-    """Chargé une fois par processus Python (donc une fois par worker Spark)."""
     global _nlp, _matcher
     if _matcher is None:
         import spacy
@@ -152,7 +127,6 @@ def _load_matcher():
 
 
 def extract_skills(title: str | None, description: str | None) -> list[str]:
-    """Compétences normalisées trouvées dans le titre et la description."""
     text = f"{title or ''}\n{description or ''}".strip()
     if not text:
         return []
@@ -164,9 +138,7 @@ def extract_skills(title: str | None, description: str | None) -> list[str]:
     return sorted({s.label_ for s in spans})
 
 
-# --------------------------------------------------------------------------
-# 2. Expérience
-# --------------------------------------------------------------------------
+
 _EXP_PATTERNS = [
     # « 3 à 5 ans d'expérience », « 3-5 ans d'expérience » -> borne basse
     re.compile(r"(\d{1,2})\s*(?:a|-|to)\s*\d{1,2}\s*ans?\s*(?:d\s*|de\s*)?(?:experience|exp\b)"),
@@ -185,7 +157,6 @@ _BEGINNER = re.compile(r"\b(debutant|debutante|jeune diplome|sortie? d ecole|pre
 
 
 def _ft_experience(declared: str | None) -> int | None:
-    """Libellé structuré France Travail : « 2 An(s) », « 12 Mois », « Débutant accepté »."""
     if not isinstance(declared, str) or not declared:
         return None
     t = unaccent(declared).lower()
@@ -201,7 +172,6 @@ def _ft_experience(declared: str | None) -> int | None:
 
 
 def extract_experience_years(description: str | None, declared: str | None = None) -> int | None:
-    """Années d'expérience minimales demandées (None si non précisé)."""
     ft = _ft_experience(declared)
     if ft is not None:
         return ft
@@ -218,7 +188,6 @@ def extract_experience_years(description: str | None, declared: str | None = Non
 
 
 def experience_level(years: int | None, title: str | None, contract_type: str | None) -> str:
-    """JUNIOR (0-2 ans), CONFIRME (3-5 ans), SENIOR (6 ans et +), sinon INCONNU."""
     if contract_type in ("STAGE", "ALTERNANCE"):
         return "JUNIOR"
     if years is not None:
@@ -233,9 +202,7 @@ def experience_level(years: int | None, title: str | None, contract_type: str | 
     return "INCONNU"
 
 
-# --------------------------------------------------------------------------
-# 3. Niveau d'études (minimum demandé)
-# --------------------------------------------------------------------------
+
 _EDU_RULES = [
     ("BAC+2", re.compile(r"\bbac\s*(?:\+|plus)?\s*2\b|\bbts\b|\bdut\b|\bniveau\s*(?:bac\s*\+\s*)?2\b")),
     ("BAC+3", re.compile(r"\bbac\s*(?:\+|plus)?\s*3\b|\blicence\b|\bbachelor\b|\bbut\s+(?:informatique|stid|mmi)\b")),
@@ -251,7 +218,6 @@ _EDU_ORDER = {"BAC+2": 2, "BAC+3": 3, "BAC+4": 4, "BAC+5": 5, "DOCTORAT": 8}
 
 
 def extract_education_level(description: str | None) -> str:
-    """Niveau d'études MINIMUM cité (« Bac+3 à Bac+5 » -> BAC+3), sinon INCONNU."""
     text = unaccent(description or "").lower().replace("'", " ").replace("’", " ")
     found = [lvl for lvl, rx in _EDU_RULES if rx.search(text)]
     if not found:
@@ -259,22 +225,14 @@ def extract_education_level(description: str | None) -> str:
     return min(found, key=_EDU_ORDER.get)
 
 
-# --------------------------------------------------------------------------
-# 5. Famille de métier (d'après le titre)
-# --------------------------------------------------------------------------
-# Hors périmètre, en deux niveaux :
-#  - mots qui excluent toujours l'offre (métiers du data center, saisie, électricité...) ;
-#  - mots de contexte (BTP, chantier, « data collection »...) qui n'excluent l'offre
-#    que si le titre ne cite PAS un vrai métier data : « Data Analyst - BTP » reste
-#    une offre de Data Analyst, « Mapping Data Collection Driver » est exclue.
-_OUT_OF_SCOPE = re.compile(r"data cent(?:er|re)|data entry|saisie|frigoriste|electricite|electricien")
+_OUT_OF_SCOPE = re.compile(r"data ?cent(?:er|re)|data entry|saisie|courants? faibles?|frigoriste|electricite|electricien")
 _OUT_OF_SCOPE_CONTEXT = re.compile(r"data collection|genie civil|btp|chantier")
 _DATA_ROLE = re.compile(
     r"data analy|data engineer|data scien|\banalyste\b|architect|ingenieur (?:data|donnees)"
     r"|chefs?(?: fe| e)? de projets? data|product owner data|data product"
 )
 
-# L'ordre compte : la première règle qui correspond l'emporte.
+
 _FAMILY_RULES = [
     ("DATA_SCIENTIST", r"data scien|scientifique des donnees|data science|statisticien"),
     ("ML_IA", r"machine learning|\bml\b|mlops|\bai engineer|\bia engineer|ingenieur (?:ia|ai)\b|deep learning|\bnlp\b|computer vision|\bllm|genai|ia generative|ingenieur intelligence artificielle|prompt engineer"),
@@ -290,6 +248,15 @@ _FAMILY_RULES = [
 _FAMILY_RULES = [(name, re.compile(rx)) for name, rx in _FAMILY_RULES]
 
 
+_GENERIC_ANALYST = re.compile(r"business analy|\banalyste?s?\b")
+_DATA_TERMS = re.compile(
+    r"\bdata\b|donnee|\bbi\b|decisionnel|analytics|\bia\b|\bai\b|intelligence artificielle|machine learning|\bml\b"
+    r"|big ?data|\betl\b|dataviz|power ?bi|scientist|statisti|\bsql\b|mlops|\bllm|database|talend|informatica|\bdba\b"
+    r"|sgbd|postgres|mongodb|\bnlp\b|gen ?ai|computer vision|deep learning|business intelligence|\bqlik|\btableau\b"
+    r"|master data|\brgpd\b|\bgdpr\b|dataiku|snowflake|databricks|spark|hadoop|kafka|reporting|\bkpi"
+)
+
+
 def classify_job_family(title: str | None) -> str:
     t = norm_text(title or "")
     if not t:
@@ -299,18 +266,18 @@ def classify_job_family(title: str | None) -> str:
         return "HORS_PERIMETRE"
     if _OUT_OF_SCOPE_CONTEXT.search(t) and not _DATA_ROLE.search(t):
         return "HORS_PERIMETRE"
+    generic_analyst = bool(_GENERIC_ANALYST.search(t)) and not _DATA_TERMS.search(t)
     for name, rx in _FAMILY_RULES:
+        if name == "DATA_ANALYST" and generic_analyst:
+            continue  # analyste sans terme data : on laisse les règles suivantes décider
         if rx.search(t):
             return name
-    # Aucune famille data reconnue : on ne garde l'offre (famille AUTRE) que si son
-    # titre relève au moins du numérique. Sinon (vente, immobilier, délégué médical...),
-    # elle a été remontée par le seul mot « data » de sa description : hors périmètre.
+    
     if not _DIGITAL_DOMAIN.search(t):
         return "HORS_PERIMETRE"
     return "AUTRE"
 
 
-# Mots du domaine numérique / data, cherchés dans le titre normalisé (sans accents).
 _DIGITAL_DOMAIN = re.compile(
     r"\bdata\b|donnee|\bbi\b|\bia\b|\bai\b|\bml\b|analy|statisti|actuai|quant"
     r"|\bsql\b|python|java|scala|spark|\bsas\b|\br\b|cloud|devops|\bsre\b|kubernetes|docker"
@@ -321,3 +288,83 @@ _DIGITAL_DOMAIN = re.compile(
     r"|consultant|reporting|etl|algorithm|intelligence|automatisation|automation|\brpa\b|machine|modelisa"
     r"|sgbd|\boracle\b|base de donnees|\bdba\b|martech"
 )
+
+
+DATA_SCORE_THRESHOLD = 3
+DATA_SCORE_MAX_EVIDENCE = 5
+
+_SCORE_TITLE_DATA = re.compile(
+    r"\bdata|donnee|\bbi\b|decisionnel|analytics|\bia\b|\bai\b|intelligence artificielle|artificial intelligence"
+    r"|machine learning|\bml\b|big ?data|datascien|\betl\b|dataviz|power ?bi|statisti|\bsql\b|mlops|\bllm"
+    r"|database|talend|informatica|\bdba\b|sgbd|postgres|mongodb|\bnlp\b|gen ?ai|computer vision|deep learning"
+    r"|business intelligence|\bqlik|\btableau\b|master data|\bmdg\b|\brgpd\b|\bgdpr\b|\bdpo\b|dataiku"
+    r"|snowflake|databricks|spark|hadoop|kafka|collibra|semarchy|\bebx\b"
+)
+_SCORE_SALES = re.compile(
+    r"commercial|business develop|account (?:manager|executive)|\bsales\b|avant vente|key account"
+    r"|ingenieur d affaires|charge d affaires"
+)
+
+_SCORE_DATA_SKILLS = {
+    "DAX", "SAS", "R",
+    "Spark", "Hadoop", "Hive", "Kafka", "Flink", "Databricks", "Snowflake", "BigQuery", "Redshift",
+    "Delta Lake", "Trino", "Data Lake", "Data Warehouse",
+    "Azure Data Factory", "Microsoft Fabric", "Azure Synapse",
+    "Airflow", "dbt", "Talend", "Informatica", "NiFi", "SSIS", "Alteryx", "ETL", "Dagster",
+    "Power BI", "Tableau", "Qlik", "Looker", "Metabase", "Superset",
+    "Machine Learning", "Deep Learning", "NLP", "LLM", "IA Générative", "MLOps", "TensorFlow", "PyTorch",
+    "scikit-learn", "Pandas", "NumPy", "Computer Vision", "MLflow", "Dataiku", "RAG",
+    "Data Governance", "Data Quality", "RGPD", "Data Catalog", "MDM", "Data Modeling",
+}
+
+_SCORE_DB_SKILLS = {"SQL", "PostgreSQL", "MySQL", "SQL Server", "Oracle", "MongoDB", "NoSQL", "Cassandra", "Neo4j", "ClickHouse"}
+_SCORE_DB_TEXT = re.compile(r"bases? de donnees|\bsgbd\b|requetes? sql")
+
+_SCORE_MISSIONS = [(name, re.compile(rx)) for name, rx in [
+    ("pipelines de données", r"pipelines? (?:de )?(?:donnees|data)|data pipelines?|flux de donnees"),
+    ("modélisation de données", r"modelisation (?:des |de )?donnees|modele de donnees|data model"),
+    ("tableaux de bord", r"tableaux? de bord|dashboards?|dataviz|data visuali"),
+    ("entrepôt / lac de données", r"entrepots? de donnees|datawarehouse|data warehouse|datamart|data lake|lakehouse"),
+    ("analyse de données", r"analyses? (?:des |de )?donnees|analyse statistique|data analy"),
+    ("qualité / gouvernance des données", r"qualite des donnees|gouvernance des donnees|data quality|data governance|referentiels? de donnees"),
+    ("modèles ML / IA", r"modeles? (?:de )?(?:machine learning|ml|predictifs?|statistiques?)|apprentissage automatique|intelligence artificielle|\bia generative\b|\bllm"),
+]]
+
+
+def data_relevance(title: str | None, description: str | None, skills: list[str] | None) -> tuple[int, str]:
+    """Score de pertinence data d'une offre et son explication lisible (data_reason)."""
+    t = norm_text(title or "")
+    d = norm_text((description or "")[:4000])
+    reasons: list[str] = []
+
+    # 1. Titre
+    if _OUT_OF_SCOPE.search(t) or (_OUT_OF_SCOPE_CONTEXT.search(t) and not _DATA_ROLE.search(t)):
+        title_pts = -5
+        reasons.append("titre exclu (data center, saisie, courants faibles, électricité, BTP...) -5")
+    elif _SCORE_TITLE_DATA.search(t):
+        title_pts = 3
+        reasons.append("titre data +3")
+        if _SCORE_SALES.search(t) and not _DATA_ROLE.search(t):
+            title_pts -= 3
+            reasons.append("métier commercial -3")
+    elif not _DIGITAL_DOMAIN.search(t):
+        title_pts = -3
+        reasons.append("titre hors numérique -3")
+    else:
+        title_pts = 0
+        reasons.append("titre IT sans terme data 0")
+
+    
+    techs = sorted({s for s in (skills or []) if s in _SCORE_DATA_SKILLS})
+    dbs = sorted({s for s in (skills or []) if s in _SCORE_DB_SKILLS})
+    if dbs or _SCORE_DB_TEXT.search(d):
+        techs.append("bases de données" + (f" ({', '.join(dbs[:3])})" if dbs else ""))
+    missions = [name for name, rx in _SCORE_MISSIONS if rx.search(d)]
+    evidence = min(len(techs) + len(missions), DATA_SCORE_MAX_EVIDENCE)
+    if techs:
+        reasons.append("technos data : " + ", ".join(techs[:6]))
+    if missions:
+        reasons.append("missions data : " + ", ".join(missions[:4]))
+    reasons.append(f"preuves +{evidence}")
+
+    return title_pts + evidence, " ; ".join(reasons)

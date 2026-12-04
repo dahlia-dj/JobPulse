@@ -1,17 +1,3 @@
-"""
-Job Gold : Silver (Parquet, MinIO) -> schéma en étoile (PostgreSQL, base job_offers_dwh).
-
-Étapes :
-  1. télécharge le Parquet Silver depuis MinIO ;
-  2. construit dimensions, faits et table de liaison avec PySpark (gold.model) ;
-  3. écrit chaque table dans le schéma de transit `gold_staging` (JDBC) ;
-  4. dans UNE transaction PostgreSQL : vide les tables `gold`, les recharge depuis
-     `gold_staging`, contrôle les comptages, puis valide. En cas d'erreur, rien
-     n'est modifié : Power BI ne voit jamais un entrepôt à moitié chargé ;
-  5. écrit un rapport qualité JSON dans MinIO.
-
-Mode « reconstruction complète », comme la couche Silver : résultat déterministe et rejouable.
-"""
 from __future__ import annotations
 
 import io
@@ -23,14 +9,14 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-
 import psycopg2
-
 from gold.schema import DDL, LOAD_ORDER, SCHEMA_VERSION, VIEWS
 
 logger = logging.getLogger(__name__)
 
 SILVER_PREFIX = "job_offers"
+REJECTED_PREFIX = "rejected/hors_perimetre"
+SILVER_REPORT_KEY = "_reports/quality_report.json"
 REPORT_KEY = "_reports/gold_report.json"
 JDBC_JAR = os.environ.get("GOLD_JDBC_JAR") or "/opt/spark-jars/postgresql-42.7.4.jar"
 
@@ -79,9 +65,10 @@ def get_spark():
     )
 
 
-def download_silver(client, bucket: str, dest: Path) -> int:
+def download_silver(client, bucket: str, dest: Path, prefix: str = SILVER_PREFIX) -> int:
+    dest.mkdir(parents=True, exist_ok=True)
     n = 0
-    for obj in client.list_objects(bucket, prefix=SILVER_PREFIX + "/", recursive=True):
+    for obj in client.list_objects(bucket, prefix=prefix + "/", recursive=True):
         if obj.object_name.endswith(".parquet"):
             target = dest / Path(obj.object_name).name
             client.fget_object(bucket, obj.object_name, str(target))
@@ -89,10 +76,22 @@ def download_silver(client, bucket: str, dest: Path) -> int:
     return n
 
 
+def read_silver_report(client, bucket: str) -> dict:
+    """Rapport du dernier traitement Silver ({} s'il est absent)."""
+    try:
+        resp = client.get_object(bucket, SILVER_REPORT_KEY)
+        try:
+            return json.loads(resp.read().decode("utf-8"))
+        finally:
+            resp.close()
+            resp.release_conn()
+    except Exception as exc:  # rapport absent : les tables qualité seront partielles
+        logger.warning("Rapport Silver illisible (%s) : tables qualité partielles", exc)
+        return {}
+
+
 def ensure_schema(conn) -> bool:
-    """Crée le schéma `gold` s'il est absent ou d'une autre version (par exemple
-    le squelette initial de postgres/init/02_create_gold_schema.sh). Renvoie True
-    si le schéma a été (re)créé."""
+
     with conn.cursor() as cur:
         cur.execute("CREATE SCHEMA IF NOT EXISTS gold_staging")
         cur.execute("SELECT to_regclass('gold.schema_version') IS NOT NULL")
@@ -166,7 +165,7 @@ def swap_into_gold(conn, counts: dict[str, int], silver_rows: int) -> dict:
 
 
 def run() -> dict:
-    from gold.model import build_star_schema
+    from gold.model import build_star_schema, quality_tables
 
     silver_bucket = os.environ["MINIO_BUCKET_SILVER"]
     client = _minio()
@@ -174,18 +173,22 @@ def run() -> dict:
     params = _pg_params()
     conn = psycopg2.connect(**params)
     try:
-        n_files = download_silver(client, silver_bucket, work)
+        n_files = download_silver(client, silver_bucket, work / "silver")
         if n_files == 0:
             raise RuntimeError(f"Aucun fichier Parquet sous {silver_bucket}/{SILVER_PREFIX}/")
+        n_rejected_files = download_silver(client, silver_bucket, work / "rejected", REJECTED_PREFIX)
+        silver_report = read_silver_report(client, silver_bucket)
 
         spark = get_spark()
-        silver = spark.read.parquet(str(work)).cache()
+        silver = spark.read.parquet(str(work / "silver")).cache()
+        rejected = spark.read.parquet(str(work / "rejected")) if n_rejected_files else None
         silver_rows = silver.count()
         if silver_rows == 0:
             raise RuntimeError("Silver vide : l'entrepôt n'est pas modifié")
 
         created = ensure_schema(conn)
         tables = build_star_schema(spark, silver)
+        tables.update(quality_tables(spark, silver, rejected, silver_report, tables["dim_source"]))
         counts = write_staging(tables, params)
         checks = swap_into_gold(conn, counts, silver_rows)
 

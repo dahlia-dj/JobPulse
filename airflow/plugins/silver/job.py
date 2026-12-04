@@ -1,12 +1,4 @@
-"""
-Job Silver : Bronze -> nettoyage / dédoublonnage (PySpark) -> Parquet (MinIO).
-
-Mode « reconstruction complète » (annexe G du CDC) : à chaque exécution, tous
-les snapshots Bronze sont relus et le dossier Silver est entièrement remplacé.
-Le résultat est donc déterministe et rejouable (idempotent).
-"""
 from __future__ import annotations
-
 import io
 import json
 import logging
@@ -16,12 +8,12 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-
 from minio import Minio
 
 logger = logging.getLogger(__name__)
 
 SILVER_PREFIX = "job_offers"
+REJECTED_PREFIX = "rejected/hors_perimetre"
 
 
 def _client() -> Minio:
@@ -34,8 +26,6 @@ def _client() -> Minio:
 
 
 def get_spark():
-    """Session Spark locale. Les workers Python (UDF) doivent retrouver le
-    package `silver` : on fixe donc PYTHONPATH et PYSPARK_PYTHON."""
     plugins_dir = str(Path(__file__).resolve().parents[1])
     os.environ["PYTHONPATH"] = os.pathsep.join(
         p for p in (plugins_dir, os.environ.get("PYTHONPATH")) if p
@@ -44,7 +34,6 @@ def get_spark():
     os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 
     from pyspark.sql import SparkSession
-
     return (
         SparkSession.builder.master("local[2]")
         .appName("silver_job_offers")
@@ -69,7 +58,6 @@ def download_bronze(client: Minio, bucket: str, dest: Path) -> int:
 
 
 def upload_dir(client: Minio, bucket: str, local_dir: Path, prefix: str) -> int:
-    """Remplace tout le préfixe `prefix` par le contenu de local_dir."""
     old = [o.object_name for o in client.list_objects(bucket, prefix=prefix + "/", recursive=True)]
     for name in old:
         client.remove_object(bucket, name)
@@ -100,10 +88,7 @@ def run() -> dict:
 
         spark = get_spark()
         df, report = build_silver(spark, str(bronze_dir))
-
-        # Périmètre temporel : seules les offres publiées depuis MIN_POSTED_DATE
-        # (par défaut 2026-01-01). Le Bronze n'est pas modifié (il reste immuable) :
-        # les anciennes offres déjà collectées sont simplement écartées ici.
+        
         from pyspark.sql import functions as F
         min_date = os.environ.get("MIN_POSTED_DATE", "2026-01-01")
         n_before = df.count()
@@ -115,17 +100,37 @@ def run() -> dict:
         report["min_posted_date"] = min_date
         report["excluded_before_min_date"] = n_before - n_rows
         logger.info("%d offres publiées avant le %s écartées", n_before - n_rows, min_date)
-        if n_rows == 0:
+
+      
+        out_of_scope = F.col("job_family") == "HORS_PERIMETRE"
+        offers = df.filter(~out_of_scope)
+      
+        rejected = df.filter(out_of_scope).withColumn(
+            "rejection_reason",
+            F.concat(F.lit("score data "), F.col("data_score").cast("string"),
+                     F.lit(" < 3 : "), F.col("data_reason")),
+        )
+        n_offers = offers.count()
+        rejected_by_source = {r["source"]: r["count"] for r in rejected.groupBy("source").count().collect()}
+        n_rejected = sum(rejected_by_source.values())
+        if n_offers == 0:
             raise RuntimeError("Silver vide : on n'écrase pas la sortie précédente")
 
         out_dir = work / "out"
-        df.coalesce(1).write.mode("overwrite").parquet(str(out_dir))
+        offers.coalesce(1).write.mode("overwrite").parquet(str(out_dir))
         n_up = upload_dir(client, silver_bucket, out_dir, SILVER_PREFIX)
+
+        rej_dir = work / "rejected"
+        rejected.coalesce(1).write.mode("overwrite").parquet(str(rej_dir))
+        upload_dir(client, silver_bucket, rej_dir, REJECTED_PREFIX)
 
         report.update(
             {
                 "bronze_files": n_files,
-                "silver_rows": n_rows,
+                "silver_rows": n_offers,
+                "rejected_rows": n_rejected,
+                "rejected_by_source": rejected_by_source,
+                "data_score_threshold": 3,
                 "parquet_files": n_up,
                 "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
@@ -135,7 +140,8 @@ def run() -> dict:
             silver_bucket, "_reports/quality_report.json",
             io.BytesIO(payload), len(payload), content_type="application/json",
         )
-        logger.info("Silver écrit : %d offres -> %s/%s", n_rows, silver_bucket, SILVER_PREFIX)
+        logger.info("Silver écrit : %d offres -> %s/%s ; %d hors périmètre -> %s/%s %s",
+                    n_offers, silver_bucket, SILVER_PREFIX, n_rejected, silver_bucket, REJECTED_PREFIX, rejected_by_source)
         return report
     finally:
         shutil.rmtree(work, ignore_errors=True)

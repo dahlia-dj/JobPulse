@@ -1,7 +1,5 @@
 #!/bin/bash
-# Exécuté automatiquement par l'image postgres au premier démarrage
-# (dossier /docker-entrypoint-initdb.d). Crée la base de l'entrepôt Gold,
-# séparée de la base de métadonnées Airflow (POSTGRES_DB).
+
 set -e
 
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-EOSQL

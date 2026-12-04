@@ -1,10 +1,5 @@
-"""Génère une clé Fernet à coller dans .env (AIRFLOW__CORE__FERNET_KEY=...).
+#Génère une clé Fernet à coller dans .env (AIRFLOW__CORE__FERNET_KEY=...).
 
-Cette clé chiffre les connexions/variables sensibles stockées par Airflow
-dans sa base de métadonnées. Usage :
-
-    python3 scripts/generate_fernet_key.py
-"""
 import base64
 import os
 

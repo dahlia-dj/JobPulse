@@ -1,17 +1,5 @@
-"""
-DAG : transformation Bronze -> Silver (nettoyage, normalisation, dédoublonnage, enrichissement).
-
-Déclenchement : automatiquement à la fin de chaque collecte, quand le DAG
-collect_job_offers publie le Dataset BRONZE_DATASET (chaînage Collecte -> Silver).
-Il peut toujours être lancé à la main (bouton ▶) pour retraiter le Bronze.
-
-En fin de DAG, la tâche check_quality publie le Dataset SILVER_DATASET : Airflow
-déclenche alors automatiquement le DAG gold_job_offers (chaînage Silver -> Gold).
-"""
 from __future__ import annotations
-
 from datetime import datetime, timedelta
-
 from airflow.datasets import Dataset
 from airflow.decorators import dag, task
 
@@ -19,11 +7,10 @@ from airflow.decorators import dag, task
 BRONZE_DATASET = Dataset("s3://job-offers-bronze/snapshots")
 SILVER_DATASET = Dataset("s3://job-offers-silver/job_offers")
 
-
 @dag(
     dag_id="silver_job_offers",
     description="Bronze (MinIO) -> Silver Parquet : nettoyage, normalisation, dédoublonnage, enrichissement",
-    schedule=[BRONZE_DATASET],  # remplace l'ancien horaire fixe de 07:00
+    schedule=[BRONZE_DATASET],  
     start_date=datetime(2026, 10, 1),
     catchup=False,
     max_active_runs=1,

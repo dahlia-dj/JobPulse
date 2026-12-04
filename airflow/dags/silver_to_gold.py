@@ -1,13 +1,5 @@
-"""
-DAG : Silver (Parquet, MinIO) -> Gold (schéma en étoile, PostgreSQL job_offers_dwh).
-
-Déclenché automatiquement par le Dataset SILVER_DATASET : dès que le DAG
-silver_job_offers a écrit un nouveau Parquet et validé sa qualité, ce DAG démarre.
-"""
 from __future__ import annotations
-
 from datetime import datetime, timedelta
-
 from airflow.datasets import Dataset
 from airflow.decorators import dag, task
 
